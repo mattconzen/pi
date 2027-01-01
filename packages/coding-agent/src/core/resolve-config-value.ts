@@ -3,11 +3,12 @@
  * Used by auth-storage.ts and model-registry.ts.
  */
 
+import { performance } from "node:perf_hooks";
 import { execSync, spawnSync } from "child_process";
 import { getShellConfig, SHELL_COMMAND_ENV_VAR } from "../utils/shell.ts";
 
 // Cache for shell command results (persists for process lifetime)
-const commandResultCache = new Map<string, string | undefined>();
+const commandResultCache = new Map<string, string>();
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_VAR_NAME_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
 
@@ -150,71 +151,146 @@ export function resolveConfigValue(config: string, env?: Record<string, string>)
 	return resolveTemplate(reference.parts, env);
 }
 
-function executeWithConfiguredShell(command: string): { executed: boolean; value: string | undefined } {
+const COMMAND_TIMEOUT_MS = 10_000;
+const COMMAND_MAX_ATTEMPTS = 2;
+
+type CommandFailure =
+	| { kind: "timeout" }
+	| { kind: "failed"; exitCode: number | null; signaled: boolean }
+	| { kind: "empty" };
+type CommandAttempt = { kind: "value"; value: string } | CommandFailure;
+type CommandResult = CommandAttempt & { attempts: number };
+
+const COMMAND_FAILURE_CODES = {
+	timeout: "CONFIG_VALUE_COMMAND_TIMEOUT",
+	failed: "CONFIG_VALUE_COMMAND_FAILED",
+	empty: "CONFIG_VALUE_COMMAND_EMPTY",
+} as const;
+
+/** A shell-backed value could not be resolved; no command, output, or raw cause is retained. */
+export class ConfigValueCommandError extends Error {
+	readonly code: (typeof COMMAND_FAILURE_CODES)[CommandFailure["kind"]];
+	readonly attempts: number;
+
+	constructor(description: string, failure: CommandFailure, attempts: number) {
+		const code = COMMAND_FAILURE_CODES[failure.kind];
+		let detail: string;
+		switch (failure.kind) {
+			case "timeout":
+				detail = `credential command timed out after ${attempts} attempt${attempts === 1 ? "" : "s"}. Try again when the credential helper and network are available.`;
+				break;
+			case "empty":
+				detail =
+					"credential command returned empty output. Sign in to the credential helper if needed, then try again.";
+				break;
+			case "failed": {
+				const status =
+					failure.exitCode !== null ? ` (exit ${failure.exitCode})` : failure.signaled ? " (signal)" : "";
+				detail = `credential command failed${status}. Sign in to the credential helper if needed, then try again.`;
+				break;
+			}
+		}
+		super(`[${code}] Failed to resolve ${description}: ${detail}`);
+		this.name = "ConfigValueCommandError";
+		this.code = code;
+		this.attempts = attempts;
+	}
+}
+
+function commandFailure(error: unknown): CommandFailure {
+	// Node subprocess exceptions are the boundary; their message/output may contain secrets.
+	if (typeof error === "object" && error !== null) {
+		if ("code" in error && error.code === "ETIMEDOUT") return { kind: "timeout" };
+		return {
+			kind: "failed",
+			exitCode:
+				"status" in error && typeof error.status === "number" && Number.isInteger(error.status)
+					? error.status
+					: null,
+			signaled: "signal" in error && error.signal !== null && error.signal !== undefined,
+		};
+	}
+	return { kind: "failed", exitCode: null, signaled: false };
+}
+
+function executeWithConfiguredShell(command: string, timeout: number): CommandAttempt | { kind: "unavailable" } {
+	let config: ReturnType<typeof getShellConfig>;
 	try {
-		const { shell, args, commandTransport } = getShellConfig();
-		const transport = commandTransport ?? "argv";
-		const commandFromStdin = transport === "stdin";
+		config = getShellConfig();
+	} catch {
+		return { kind: "unavailable" };
+	}
+	const { shell, args, commandTransport } = config;
+	const transport = commandTransport ?? "argv";
+	const commandFromStdin = transport === "stdin";
+	try {
 		const result = spawnSync(shell, transport === "argv" ? [...args, command] : args, {
 			encoding: "utf-8",
 			env: transport === "env" ? { ...process.env, [SHELL_COMMAND_ENV_VAR]: command } : undefined,
 			input: commandFromStdin ? command : undefined,
-			timeout: 10000,
+			timeout,
+			killSignal: "SIGKILL",
 			stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "ignore"],
 			shell: false,
 			windowsHide: true,
 		});
-
 		if (result.error) {
-			const error = result.error as NodeJS.ErrnoException;
-			if (error.code === "ENOENT") {
-				return { executed: false, value: undefined };
-			}
-			return { executed: true, value: undefined };
+			if ((result.error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "unavailable" };
+			return commandFailure(result.error);
 		}
-
-		if (result.status !== 0) {
-			return { executed: true, value: undefined };
-		}
-
+		if (result.status !== 0) return { kind: "failed", exitCode: result.status, signaled: result.signal !== null };
 		const value = (result.stdout ?? "").trim();
-		return { executed: true, value: value || undefined };
-	} catch {
-		return { executed: false, value: undefined };
+		return value ? { kind: "value", value } : { kind: "empty" };
+	} catch (error) {
+		return commandFailure(error);
 	}
 }
 
-function executeWithDefaultShell(command: string): string | undefined {
+function executeWithDefaultShell(command: string, timeout: number): CommandAttempt {
 	try {
 		const output = execSync(command, {
 			encoding: "utf-8",
-			timeout: 10000,
+			timeout,
+			killSignal: "SIGKILL",
 			stdio: ["ignore", "pipe", "ignore"],
 		});
-		return output.trim() || undefined;
-	} catch {
-		return undefined;
+		const value = output.trim();
+		return value ? { kind: "value", value } : { kind: "empty" };
+	} catch (error) {
+		return commandFailure(error);
 	}
 }
 
-function executeCommandUncached(commandConfig: string): string | undefined {
+function executeCommandUncached(commandConfig: string): CommandResult {
 	const command = commandConfig.slice(1);
-	return process.platform === "win32"
-		? (() => {
-				const configuredResult = executeWithConfiguredShell(command);
-				return configuredResult.executed ? configuredResult.value : executeWithDefaultShell(command);
-			})()
-		: executeWithDefaultShell(command);
+	const deadline = performance.now() + COMMAND_TIMEOUT_MS * COMMAND_MAX_ATTEMPTS;
+	let result: CommandAttempt = { kind: "timeout" };
+	let attempts = 0;
+	while (attempts < COMMAND_MAX_ATTEMPTS) {
+		const remaining = Math.ceil(deadline - performance.now());
+		if (remaining <= 0) break;
+		const timeout = Math.min(COMMAND_TIMEOUT_MS, remaining);
+		attempts += 1;
+		if (process.platform === "win32") {
+			const configured = executeWithConfiguredShell(command, timeout);
+			result = configured.kind === "unavailable" ? executeWithDefaultShell(command, timeout) : configured;
+		} else {
+			result = executeWithDefaultShell(command, timeout);
+		}
+		// Only command timeouts get a second refresh, before any provider request is sent.
+		if (result.kind !== "timeout") break;
+	}
+	return { ...result, attempts };
 }
 
 function executeCommand(commandConfig: string): string | undefined {
-	if (commandResultCache.has(commandConfig)) {
-		return commandResultCache.get(commandConfig);
-	}
+	const cached = commandResultCache.get(commandConfig);
+	if (cached !== undefined) return cached;
 
 	const result = executeCommandUncached(commandConfig);
-	commandResultCache.set(commandConfig, result);
-	return result;
+	if (result.kind !== "value") return undefined;
+	commandResultCache.set(commandConfig, result.value);
+	return result.value;
 }
 
 /**
@@ -223,21 +299,29 @@ function executeCommand(commandConfig: string): string | undefined {
 export function resolveConfigValueUncached(config: string, env?: Record<string, string>): string | undefined {
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
-		return executeCommandUncached(reference.config);
+		const result = executeCommandUncached(reference.config);
+		return result.kind === "value" ? result.value : undefined;
 	}
 	return resolveTemplate(reference.parts, env);
 }
 
-export function resolveConfigValueOrThrow(config: string, description: string, env?: Record<string, string>): string {
-	const resolvedValue = resolveConfigValueUncached(config, env);
-	if (resolvedValue !== undefined) {
-		return resolvedValue;
-	}
-
+export function resolveConfigValueOrThrow(
+	config: string,
+	description: string,
+	env?: Record<string, string>,
+	cache: "process" | "none" = "none",
+): string {
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
-		throw new Error(`Failed to resolve ${description} from shell command: ${reference.config.slice(1)}`);
+		const cached = cache === "process" ? commandResultCache.get(reference.config) : undefined;
+		if (cached !== undefined) return cached;
+		const result = executeCommandUncached(reference.config);
+		if (result.kind !== "value") throw new ConfigValueCommandError(description, result, result.attempts);
+		if (cache === "process") commandResultCache.set(reference.config, result.value);
+		return result.value;
 	}
+	const resolvedValue = resolveTemplate(reference.parts, env);
+	if (resolvedValue !== undefined) return resolvedValue;
 
 	if (reference.type === "template") {
 		const missingEnvVars = getMissingConfigValueEnvVarNames(config, env);

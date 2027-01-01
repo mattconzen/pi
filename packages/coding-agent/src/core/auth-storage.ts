@@ -12,7 +12,12 @@ import { getAgentDir } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { clearConfigValueCacheEntry, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
+import {
+	clearConfigValueCacheEntry,
+	isCommandConfigValue,
+	resolveConfigValue,
+	resolveConfigValueOrThrow,
+} from "./resolve-config-value.ts";
 
 type AuthStorageData = Record<string, Credential>;
 
@@ -445,7 +450,10 @@ export class AuthStorage implements CredentialStore {
 		options?.signal?.throwIfAborted();
 		if (credential?.type !== "api_key") return credential;
 		if (credential.key === undefined) return credential;
-		return { ...credential, key: resolveConfigValue(credential.key, credential.env) };
+		const key = isCommandConfigValue(credential.key)
+			? resolveConfigValueOrThrow(credential.key, `API key for provider "${provider}"`, credential.env, "process")
+			: resolveConfigValue(credential.key, credential.env);
+		return { ...credential, key };
 	}
 
 	async modify(
@@ -472,7 +480,7 @@ export class AuthStorage implements CredentialStore {
 		}, options);
 		this.updateReadState(latestData, revision);
 		// Command results are cached for the process. Saving a `!command` key, even the same one, runs it
-		// again, so signing in to a secrets manager and saving the key again recovers from a failure.
+		// again, so saving the key refreshes a previously successful command result.
 		if (written?.type === "api_key" && written.key) clearConfigValueCacheEntry(written.key);
 		return result;
 	}

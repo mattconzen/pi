@@ -84,6 +84,7 @@ import {
 	validateExtensionProvider,
 } from "./provider-composer.ts";
 import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
+import { ConfigValueCommandError } from "./resolve-config-value.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
 	createVirtualModel,
@@ -346,30 +347,45 @@ export class ModelRuntime implements Models {
 		};
 	}
 
+	private async providerAvailability(
+		providerId: string,
+		signal: AbortSignal,
+	): Promise<{ available: readonly Model<Api>[]; auth: AuthCheck | undefined }> {
+		try {
+			const auth = await this.models.checkAuth(providerId, { signal });
+			return { available: auth ? await this.models.getAvailable(providerId, { signal }) : [], auth };
+		} catch (error) {
+			signal.throwIfAborted();
+			// A command-backed stored key can be present but unresolved; request paths still surface its error.
+			if (
+				error instanceof ConfigValueCommandError ||
+				(error instanceof ModelsError && error.cause instanceof ConfigValueCommandError)
+			) {
+				return { available: [], auth: undefined };
+			}
+			throw error;
+		}
+	}
+
 	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
 		const providers = this.models.getProviders();
-		const [available, checks, credentials] = await Promise.all([
-			this.models.getAvailable(undefined, { signal }),
+		const [availability, credentials] = await Promise.all([
 			Promise.all(
-				providers.map(
-					async (provider): Promise<[string, AuthCheck | undefined]> => [
-						provider.id,
-						await this.models.checkAuth(provider.id, { signal }),
-					],
-				),
+				providers.map(async (provider) => ({
+					providerId: provider.id,
+					...(await this.providerAvailability(provider.id, signal)),
+				})),
 			),
 			this.credentials.list({ signal }),
 		]);
 		if (seq !== this.availabilityRefreshSeq) return;
-		const auth = new Map(checks);
+		const auth = new Map(availability.map((entry) => [entry.providerId, entry.auth]));
 		const configuredProviders = new Set(
-			checks
-				.filter((entry): entry is [string, AuthCheck] => entry[1] !== undefined)
-				.map(([providerId]) => providerId),
+			availability.filter((entry) => entry.auth !== undefined).map((entry) => entry.providerId),
 		);
 		this.snapshot = {
 			all: [...this.models.getModels()],
-			available: [...available],
+			available: availability.flatMap((entry) => entry.available),
 			configuredProviders,
 			storedProviders: new Set(credentials.map((entry) => entry.providerId)),
 			auth,
@@ -418,10 +434,9 @@ export class ModelRuntime implements Models {
 		this.providerAvailabilitySeq.set(providerId, providerSeq);
 		const errorSeq = ++this.availabilityErrorSeq;
 		try {
-			const [available, auth, credential] = await Promise.all([
-				this.models.getAvailable(providerId, { signal }),
-				this.models.checkAuth(providerId, { signal }),
-				this.credentials.read(providerId, { signal }),
+			const [{ available, auth }, credentials] = await Promise.all([
+				this.providerAvailability(providerId, signal),
+				this.credentials.list({ signal }),
 			]);
 			signal.throwIfAborted();
 			if (this.providerAvailabilitySeq.get(providerId) !== providerSeq) return;
@@ -435,7 +450,7 @@ export class ModelRuntime implements Models {
 				configuredProviders.delete(providerId);
 				authByProvider.delete(providerId);
 			}
-			if (credential) storedProviders.add(providerId);
+			if (credentials.some((entry) => entry.providerId === providerId)) storedProviders.add(providerId);
 			else storedProviders.delete(providerId);
 			const others = this.snapshot.available.filter((model) => model.provider !== providerId);
 			this.snapshot = {

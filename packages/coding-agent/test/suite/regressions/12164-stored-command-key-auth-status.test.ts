@@ -30,5 +30,12 @@ describe("issue #12164 stored command key auth status", () => {
 		expect(runtime.hasConfiguredAuth("failing-command")).toBe(false);
 		expect(runtime.getProviderAuthStatus("working-command")).toEqual({ configured: true, source: "stored" });
 		expect(runtime.hasConfiguredAuth("working-command")).toBe(true);
+		expect(runtime.getAvailableSnapshot().some((model) => model.provider === "working-command")).toBe(true);
+		await expect(runtime.getAuth("failing-command")).rejects.toMatchObject({
+			cause: { code: "CONFIG_VALUE_COMMAND_FAILED" },
+		});
+		await runtime.refresh({ allowNetwork: false, providers: ["failing-command"] });
+		expect(runtime.getProviderAuthStatus("failing-command")).toEqual({ configured: false, source: "stored" });
+		expect(runtime.getAvailableSnapshot().some((model) => model.provider === "working-command")).toBe(true);
 	});
 });

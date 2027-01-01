@@ -44,22 +44,29 @@ describe("AuthStorage", () => {
 		expect(await storage.read("anthropic")).toEqual({ type: "api_key", key: "command-key" });
 	});
 
-	// Regression test for #12164: a failed command stays cached until the key is saved again.
+	// #12164: saving a command-backed key must invalidate its successful cached result.
 	test("runs a command-backed key again after it is saved", async () => {
 		const name = `PI_TEST_AUTH_STORAGE_COMMAND_${Date.now()}`;
 		const credential = { type: "api_key" as const, key: `!printenv ${name}` };
 		writeAuthJson({ anthropic: credential });
 		const storage = AuthStorage.create(authJsonPath);
 		try {
-			expect(await storage.read("anthropic")).toEqual({ type: "api_key", key: undefined });
-			process.env[name] = "command-key";
-			expect(await storage.read("anthropic")).toEqual({ type: "api_key", key: undefined });
+			await expect(storage.read("anthropic")).rejects.toMatchObject({ code: "CONFIG_VALUE_COMMAND_FAILED" });
+			vi.stubEnv(name, "previous-key");
+			expect(await storage.read("anthropic")).toEqual({ type: "api_key", key: "previous-key" });
+			vi.stubEnv(name, "command-key");
+			expect(await storage.read("anthropic")).toEqual({ type: "api_key", key: "previous-key" });
 
 			await storage.modify("anthropic", async () => credential);
 			expect(await storage.read("anthropic")).toEqual({ type: "api_key", key: "command-key" });
 		} finally {
 			delete process.env[name];
 		}
+	});
+
+	test("rejects an empty command-backed key with a sanitized resolution error", async () => {
+		const storage = AuthStorage.inMemory({ provider: { type: "api_key", key: "!printf ''" } });
+		await expect(storage.read("provider")).rejects.toMatchObject({ code: "CONFIG_VALUE_COMMAND_EMPTY" });
 	});
 
 	test("returns OAuth credentials unchanged", async () => {
